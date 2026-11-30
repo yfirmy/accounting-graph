@@ -379,11 +379,20 @@ site Splitwise ou via `get_groups` de l'API.
 
 Créer une application et une clé personnelle depuis
 [Splitwise Apps](https://secure.splitwise.com/apps), puis définir la variable
-d'environnement `SPLITWISE_API_KEY` dans le terminal qui lance l'application.
-Ne pas mettre la clé dans les fichiers versionnés. Le nom de cette variable est
-configurable avec `token_env`. Sans clé, l'import bancaire peut aboutir et les
-envois restent en attente. Si le chemin de règles est renseigné mais le fichier
-est absent ou invalide, l'import s'arrête avant de modifier les données.
+d'environnement `SPLITWISE_API_KEY`. Si la variable a déjà été définie dans le
+terminal, l'exporter avant de lancer Python.
+
+```sh
+export SPLITWISE_API_KEY
+python3 -c 'import os; print("Variable reçue par Python" if os.getenv("SPLITWISE_API_KEY", "").strip() else "Variable absente ou vide")'
+```
+
+Ce contrôle indique si Python reçoit une valeur sans afficher la clé. Un lancement
+depuis un IDE ou une tâche planifiée utilise l'environnement de ce lanceur. Si
+`token_env` désigne un autre nom, utiliser ce nom dans les deux commandes. Sans
+clé, l'import bancaire peut aboutir et les envois restent en attente. Conserver la
+clé hors des fichiers versionnés. Un fichier de règles configuré mais absent ou
+invalide interrompt la commande avant toute modification des données.
 
 Une règle correspond à un compte (avec `X` pour masquer chaque chiffre), une
 regex recherchée n'importe où dans le libellé et des jours de semaine
@@ -505,22 +514,21 @@ L'API ne fournit pas ici de garantie d'idempotence : une saisie concurrente sur
 iPhone, un retard de visibilité ou une modification de date/note peut encore
 nécessiter une vérification manuelle.
 
-Un échec réseau ne remet pas en cause un import bancaire déjà validé. Pour
-reprendre les envois en attente, réimporter explicitement le même fichier OFX :
+Pour reprendre les envois en attente, y compris après un échec réseau ou une
+confirmation reportée, lancer la synchronisation depuis le répertoire du projet.
 
 ```sh
-python3 accounts-analysis.py --import /chemin/vers/releve.ofx
+python3 accounts-analysis.py --sync-splitwise
 ```
 
-La reprise concerne les comptes présents dans ce fichier. Les envois en attente
-conservent la règle, le groupe et le contenu fixés lors de leur premier import :
-modifier les règles affecte les nouvelles transactions, pas les candidatures
-existantes. Désactiver l'intégration suspend aussi les reprises.
+Cette option traite la file Splitwise des bases existantes des comptes configurés,
+sans fichier OFX. Les dépenses reprennent avec la règle, le groupe et le contenu
+enregistrés lors de l'import. Les contrôles de doublons et les confirmations
+s'appliquent aussi lors d'une reprise. Désactiver l'intégration suspend les envois.
 
-Sans `--import`, aucun appel Splitwise n'est effectué. Avec `--dry-run`, les
-catégories sont évaluées localement, mais aucun appel réseau, aucune confirmation
-ni aucun suivi persistant n'est effectué ; les doublons distants ne sont donc pas
-vérifiés dans ce mode.
+`--import` continue de traiter la file des comptes présents dans le relevé. Les
+deux modes se lancent séparément. `--dry-run` suspend tout appel Splitwise et,
+lors d'un import, évalue les catégories localement.
 
 Référence : [documentation officielle de l'API Splitwise](https://dev.splitwise.com/),
 notamment `get_expenses` et `create_expense`. Les erreurs renvoyées dans une réponse
@@ -586,8 +594,8 @@ de même règle et date peuvent viser des comptes distincts ; des masques qui se
 chevauchent sont refusés.
 
 Préparer l'exception **avant l'import et l'envoi**. Elle peut aussi être ajoutée
-pour une dépense déjà en attente, avant de réimporter explicitement un OFX du
-compte concerné. Les règles d'éligibilité restent évaluées sur le montant bancaire
+pour une dépense déjà en attente avant de lancer `--sync-splitwise`.
+Les règles d'éligibilité restent évaluées sur le montant bancaire
 original ; un ajustement ne rend pas éligible une dépense exclue par les règles.
 
 Une correspondance unique reçoit automatiquement la déduction : une dépense de
@@ -603,8 +611,8 @@ accident. Les imports de tous les comptes du fichier sont enregistrés avant cet
 sélection. Seules les autres bases `account_*.db` dont le numéro correspond au
 masque `account` sont ouvertes en lecture
 pour retrouver une application passée de l'exception ou une correspondance
-supplémentaire. Une dépense appartenant à un compte absent de l'import ne peut pas
-être modifiée : réimporter un relevé contenant ce compte pour la traiter.
+supplémentaire. Pour traiter une dépense d'un compte configuré qui ne figurait pas
+dans l'import, lancer `--sync-splitwise`.
 
 Une exception sans correspondance est signalée. Une part personnelle supérieure
 au total bancaire augmenté des tickets restaurant bloque l'envoi concerné, jusqu'à
@@ -625,7 +633,7 @@ exception déjà appliquée interrompt les envois pour éviter un double ajustem
 Même en l'absence de clé API, l’ajustement peut être enregistré localement et
 l'envoi reste en attente avec le bon montant.
 
-Sans `--import`, aucune exception n'est appliquée. Avec `--dry-run`, le fichier
-est validé, mais aucun ajustement persistant ni sélection interactive n'a lieu.
-Un fichier configuré mais absent, une règle inconnue, une date ou un montant
-invalide interrompt le traitement avant les imports.
+Les exceptions sont traitées avec `--import` ou `--sync-splitwise`. Avec
+`--dry-run`, seul le fichier de configuration des exceptions est validé. Un
+fichier configuré mais absent, une règle inconnue, une date ou un montant
+invalide interrompt la commande avant toute modification des données.

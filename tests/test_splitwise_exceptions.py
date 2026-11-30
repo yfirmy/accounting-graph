@@ -190,6 +190,25 @@ class PersonalExceptionTests(unittest.TestCase):
         self.assertEqual([call.args[0]['cost'] for call in self.client.create.call_args_list], ['50.00', '60.00'])
         self.assertEqual(list(previous.iterdump()), before)
 
+    def test_pending_exception_upgrades_legacy_adjustments_without_import(self):
+        self.settings.exceptions = [self.voucher_exception(personal=1000)]
+        self.queue()
+        self.connection.execute('DROP TABLE SPLITWISE_ADJUSTMENTS')
+        self.connection.execute('''CREATE TABLE SPLITWISE_ADJUSTMENTS (
+            EXCEPTION_ID TEXT PRIMARY KEY, TRANSACTION_ID TEXT UNIQUE, RULE_ID TEXT,
+            PURCHASE_DATE TEXT, PERSONAL_CENTS INTEGER, ORIGINAL_CENTS INTEGER, APPLIED_AT TEXT)''')
+        self.connection.commit()
+        self.sync()
+
+        backups = list((self.root / 'backups').glob('*.db'))
+        self.assertEqual(len(backups), 1)
+        with contextlib.closing(sqlite3.connect(backups[0])) as backup:
+            self.assertEqual(backup.execute('SELECT STATE FROM SPLITWISE_EXPORTS').fetchone(), ('pending',))
+        self.client.create.assert_called_once()
+        self.assertEqual(self.client.create.call_args.args[0]['cost'], '75.00')
+        self.assertEqual(self.connection.execute('SELECT MEAL_VOUCHER_CENTS FROM SPLITWISE_ADJUSTMENTS').fetchone(),
+                         (2500,))
+
     def test_unimported_account_candidate_blocks_automatic_selection(self):
         other = self.database(self.root / 'account_123111.db')
         current = self.database(self.root / 'account_123222.db')

@@ -21,6 +21,10 @@ def alerts_need_upgrade(connection):
     return not {'CREATED_AT', 'ACKNOWLEDGED_AT'} <= alert_columns(connection)
 
 
+def splitwise_adjustment_columns(connection):
+    return {row[1] for row in connection.execute('PRAGMA table_info(SPLITWISE_ADJUSTMENTS)')}
+
+
 def backup_before_upgrade(connection, dry_run=False):
     """Back up committed, on-disk databases before their first schema upgrade.
 
@@ -40,8 +44,7 @@ def backup_before_upgrade(connection, dry_run=False):
     if (columns.get('ID', '').upper() != 'INTEGER'
             and {'POSTED_AT', 'AMOUNT_CENTS', 'MATCHED_RULES'} <= columns.keys()
             and observations and exports and adjustments and not alerts_need_upgrade(connection)
-            and 'MEAL_VOUCHER_CENTS' in {row[1] for row in connection.execute(
-                'PRAGMA table_info(SPLITWISE_ADJUSTMENTS)')}):
+            and 'MEAL_VOUCHER_CENTS' in splitwise_adjustment_columns(connection)):
         return None
     filename = next(row[2] for row in connection.execute('PRAGMA database_list') if row[1] == 'main')
     if not filename:
@@ -100,8 +103,8 @@ def _upgrade_transaction_ids(connection, columns):
     return objects
 
 
-def _prepare_adjustments(connection):
-    columns = {row[1] for row in connection.execute('PRAGMA table_info(SPLITWISE_ADJUSTMENTS)')}
+def prepare_splitwise_adjustments(connection):
+    columns = splitwise_adjustment_columns(connection)
     migrate = columns and 'MEAL_VOUCHER_CENTS' not in columns
     objects = []
     if migrate:
@@ -180,7 +183,7 @@ def _prepare_schema(connection):
             ('pending', 'sending', 'uncertain', 'submitted', 'linked', 'skipped')),
         MARKER TEXT NOT NULL UNIQUE, PAYLOAD TEXT, EXPENSE_ID TEXT,
         UPDATED_AT TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    _prepare_adjustments(connection)
+    prepare_splitwise_adjustments(connection)
     # Restore triggers only after backfilling the new columns, so migration
     # does not fire application-specific update triggers on historical rows.
     for (sql,) in objects:

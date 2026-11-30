@@ -1,3 +1,4 @@
+import configparser
 import contextlib
 import datetime as dt
 from decimal import Decimal
@@ -327,6 +328,56 @@ class SplitwiseTests(unittest.TestCase):
             sync_pending(self.connection, self.settings)
         client.assert_not_called()
         self.assertEqual(self.state(), ('pending', None))
+
+    def test_cli_sync_resumes_configured_accounts_without_import(self):
+        root = Path(self.temp.name)
+        accounts = ('123456', '654456', '999456')
+        config = configparser.RawConfigParser()
+        config.read_dict({'Directories': {'database': str(root)},
+                          'Accounts': {'123456': 'Courant', '654456': 'Commun', '111456': 'Ancien'},
+                          'Files': {'splitwise_rules': str(self.filename)}})
+        with contextlib.ExitStack() as stack:
+            databases = {}
+            for account in accounts:
+                path = root / ('account_' + account + '.db')
+                database = stack.enter_context(contextlib.closing(sqlite3.connect(path)))
+                history = self.history('1000', self.operation(identifier=account))
+                history.account_id = account
+                reconcile_import(history, database, on_new_transaction=lambda conn, op: enqueue(
+                    conn, self.settings, history.account_id, op))
+                databases[account] = database
+            old_path = root / 'account_111456.db'
+            with contextlib.closing(sqlite3.connect(old_path)) as old:
+                old.execute('CREATE TABLE TRANSACTIONS (ID INTEGER PRIMARY KEY)')
+            old_contents = old_path.read_bytes()
+            before = {account: self.banking_rows(db) for account, db in databases.items()}
+            stack.enter_context(patch.object(app, 'config', config))
+            stack.enter_context(patch.object(config, 'read', return_value=['conf/properties.ini']))
+            client = stack.enter_context(patch('splitwise_sync.Client', return_value=self.client))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+            with patch.dict('os.environ', {'SPLITWISE_API_KEY': '  '}, clear=True):
+                self.assertEqual(app.cli(['--sync-splitwise']), 0)
+            self.assertEqual(output.getvalue().count('SPLITWISE_API_KEY'), 1)
+            client.assert_not_called()
+            with patch.dict('os.environ', {'SPLITWISE_API_KEY': 'test-token'}, clear=True):
+                self.assertEqual(app.cli(['--sync-splitwise', '--dry-run']), 0)
+                client.assert_not_called()
+                self.assertEqual(app.cli(['--sync-splitwise']), 0)
+                self.assertEqual(app.cli(['--sync-splitwise']), 0)
+
+            client.assert_called_once_with('test-token')
+            self.assertEqual(self.client.create.call_count, 2)
+            self.assertIn('aucune dépense en attente', output.getvalue())
+            self.assertEqual(old_path.read_bytes(), old_contents)
+            for account, db in databases.items():
+                state = db.execute('SELECT STATE FROM SPLITWISE_EXPORTS').fetchone()[0]
+                self.assertEqual(state, 'pending' if account == accounts[-1] else 'submitted')
+                self.assertEqual(self.banking_rows(db), before[account])
+
+    def banking_rows(self, database):
+        return (database.execute('SELECT * FROM TRANSACTIONS').fetchall(),
+                database.execute('SELECT * FROM BALANCE_OBSERVATIONS').fetchall())
 
     def test_noninteractive_and_eof_never_authorize(self):
         with patch('sys.stdin.isatty', return_value=False), patch('builtins.input') as read:

@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 
+from database_schema import backup_before_upgrade, prepare_splitwise_adjustments, splitwise_adjustment_columns
 from money import cents
 
 
@@ -86,8 +87,8 @@ def apply_exceptions(connections, writable, exceptions, prompt):
             if not matches_account(item.account, accounts[connection]):
                 continue
             tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'SPLITWISE_ADJUSTMENTS' in tables:
-                columns = {row[1] for row in connection.execute('PRAGMA table_info(SPLITWISE_ADJUSTMENTS)')}
+            columns = splitwise_adjustment_columns(connection)
+            if columns:
                 voucher_column = 'MEAL_VOUCHER_CENTS' if 'MEAL_VOUCHER_CENTS' in columns else '0'
                 applied.extend(connection.execute('''SELECT EXCEPTION_ID, RULE_ID, PURCHASE_DATE, PERSONAL_CENTS, {}
                     FROM SPLITWISE_ADJUSTMENTS WHERE EXCEPTION_ID = ? OR (RULE_ID = ? AND PURCHASE_DATE = ?)'''.format(voucher_column),
@@ -131,7 +132,7 @@ def apply_exceptions(connections, writable, exceptions, prompt):
             selected = candidates[int(answer) - 1]
         connection, identifier, state, payload = selected
         if connection not in writable:
-            print('Splitwise : exception [{}] en attente ; réimporter un OFX contenant le compte choisi.'.format(item.name))
+            print('Splitwise : exception [{}] en attente. Utilisez --sync-splitwise si le compte choisi est configuré.'.format(item.name))
             continue
         if state != 'pending':
             print('Splitwise : exception [{}] non appliquée : dépense {}. '
@@ -145,19 +146,24 @@ def apply_exceptions(connections, writable, exceptions, prompt):
             continue
         remaining = total - item.personal_cents
         adjusted = dict(payload, cost=euros(remaining))
+        upgrade = 'MEAL_VOUCHER_CENTS' not in splitwise_adjustment_columns(connection)
+        if upgrade:
+            backup_before_upgrade(connection)
         with connection:
             connection.execute('BEGIN IMMEDIATE')
             # Do not change an expense that another process has started sending.
             current = connection.execute('SELECT STATE, PAYLOAD FROM SPLITWISE_EXPORTS WHERE TRANSACTION_ID = ?',
                                          (identifier,)).fetchone()
             if current is None or current[0] != 'pending' or json.loads(current[1]) != payload:
-                raise ValueError('La dépense a changé pendant le traitement de son exception ; relancer l’import.')
+                raise ValueError('La dépense a changé pendant le traitement de son exception. Relancez --sync-splitwise.')
+            if upgrade:
+                prepare_splitwise_adjustments(connection)
             updated = connection.execute('''UPDATE SPLITWISE_EXPORTS SET PAYLOAD = ?, STATE = ?,
                 UPDATED_AT = CURRENT_TIMESTAMP WHERE TRANSACTION_ID = ? AND STATE = 'pending' AND PAYLOAD = ?''',
                 (json.dumps(adjusted, ensure_ascii=False), 'pending' if remaining else 'skipped',
                  identifier, current[1]))
             if updated.rowcount != 1:
-                raise ValueError('La dépense a changé pendant le traitement de son exception ; relancer l’import.')
+                raise ValueError('La dépense a changé pendant le traitement de son exception. Relancez --sync-splitwise.')
             connection.execute('''INSERT INTO SPLITWISE_ADJUSTMENTS
                 (EXCEPTION_ID, TRANSACTION_ID, RULE_ID, PURCHASE_DATE, PERSONAL_CENTS, ORIGINAL_CENTS, MEAL_VOUCHER_CENTS)
                 VALUES (?, ?, ?, ?, ?, ?, ?)''',

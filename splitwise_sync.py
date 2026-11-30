@@ -387,7 +387,7 @@ def _deliver(connection, client, prompt, blocked=()):
             _state(connection, identifier, 'submitted', expense_id)
             print('Splitwise : dépense créée, ID {} — {}'.format(expense_id, summary))
         except (APIError, ValueError) as exc:
-            print('Splitwise : envoi suspendu ; reprise au prochain import. ' + str(exc))
+            print('Splitwise : envoi suspendu. Relancez --sync-splitwise. ' + str(exc))
             # Stop this batch on API failures, retaining all remaining work.
             break
 
@@ -396,7 +396,7 @@ def sync_pending(connection, settings, client=None, prompt=ask):
     return sync_pending_many([connection], settings, client=client, prompt=prompt)
 
 
-def sync_pending_many(connections, settings, client=None, prompt=ask):
+def sync_pending_many(connections, settings, client=None, prompt=ask, *, report_empty=False):
     if settings is None:
         return
     if any(connection.in_transaction for connection in connections):
@@ -418,17 +418,24 @@ def sync_pending_many(connections, settings, client=None, prompt=ask):
                                 and path.resolve() not in filenames and path.is_file()):
                             lookup.append(stack.enter_context(closing(sqlite3.connect(
                                 path.resolve().as_uri() + '?mode=ro', uri=True))))
-            blocked = apply_exceptions(lookup, connections, settings.exceptions, prompt)
+            outboxes = [connection for connection in connections if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'SPLITWISE_EXPORTS'"
+            ).fetchone()]
+            blocked = apply_exceptions(lookup, outboxes, settings.exceptions, prompt)
             if not any(connection.execute("SELECT 1 FROM SPLITWISE_EXPORTS WHERE STATE IN ('pending', 'sending', 'uncertain') LIMIT 1").fetchone()
-                       for connection in connections):
+                       for connection in outboxes):
+                if report_empty:
+                    print('Splitwise : aucune dépense en attente.')
                 return
             if client is None:
-                token = os.environ.get(settings.token_env)
+                token = os.environ.get(settings.token_env, '').strip()
                 if not token:
-                    print('Splitwise : variable {} absente ; envois conservés en attente.'.format(settings.token_env))
+                    print('Splitwise : {} est absente ou vide dans l’environnement de Python. '
+                          'Exportez cette variable dans le terminal avant de relancer la commande. '
+                          'Les dépenses restent en attente.'.format(settings.token_env))
                     return
                 client = Client(token)
-            for connection in connections:
+            for connection in outboxes:
                 _deliver(connection, client, prompt, blocked[connection])
     except Timeout:
-        print('Splitwise : un autre envoi est en cours ; reprise au prochain import.')
+        print('Splitwise : un autre envoi est en cours. Relancez --sync-splitwise une fois cet envoi terminé.')

@@ -9,7 +9,7 @@ import os
 import re
 import argparse
 import math
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import dateutil
@@ -31,6 +31,7 @@ MONTHS_IN_YEAR = 12
 DAYS_IN_MONTH = 31
 PAY_DAY = 28
 IMPORT_FLAG = "--import"
+SYNC_SPLITWISE_FLAG = "--sync-splitwise"
 DRY_RUN_FLAG = "--dry-run"
 DEBUG_FLAG = "--debug"
 CSV_OUTPUT_FLAG = "--csv-output"
@@ -397,12 +398,17 @@ def parse_file(filename: str, csv_output_mode: bool):
         raise ValueError("Invalid file format")
 
 
-def process_statements(new_account_statements: [AccountStatement], dry_run_mode: bool, debug_mode: bool):
-    rules = load_rules(config.get('Files', 'legitimacy_rules', fallback='legitimacy_rules.ini'))
+def configured_splitwise():
     splitwise = load_splitwise_settings(config.get('Files', 'splitwise_rules', fallback=None))
     if splitwise is not None:
         splitwise.exceptions = load_exceptions(
             config.get('Files', 'splitwise_exceptions', fallback=None), splitwise.rules)
+    return splitwise
+
+
+def process_statements(new_account_statements: [AccountStatement], dry_run_mode: bool, debug_mode: bool):
+    rules = load_rules(config.get('Files', 'legitimacy_rules', fallback='legitimacy_rules.ini'))
+    splitwise = configured_splitwise()
     output_directory = config.get('Directories', 'output') if not dry_run_mode else None
     if not dry_run_mode and not output_directory.strip():
         raise ValueError('Missing output directory for transaction alerts')
@@ -507,14 +513,10 @@ def draw_stored_history(account_id, connection, debug_mode):
     analyse_operations(whole_statements, connection, debug_mode)
 
 
-def replay_analysis(dry_run_mode=False, debug_mode=False):
-    rules = load_rules(config.get('Files', 'legitimacy_rules', fallback='legitimacy_rules.ini'))
+def configured_databases():
     directory = Path(config.get('Directories', 'database')).expanduser()
     if not directory.is_dir():
         raise ValueError('Répertoire des bases introuvable : ' + str(directory))
-    output = config.get('Directories', 'output') if not dry_run_mode else None
-    if not dry_run_mode and not output.strip():
-        raise ValueError('Missing output directory for transaction alerts')
     databases = []
     for path in sorted(directory.glob('account_*.db')):
         if not path.is_file():
@@ -527,6 +529,30 @@ def replay_analysis(dry_run_mode=False, debug_mode=False):
         databases.append((account_id, path))
     if not databases:
         raise ValueError('Aucune base existante correspondant aux comptes configurés.')
+    return databases
+
+
+def sync_splitwise(dry_run_mode=False):
+    splitwise = configured_splitwise()
+    if splitwise is None:
+        print('Splitwise : intégration désactivée.')
+        return
+    if dry_run_mode:
+        print('Splitwise : simulation, aucun envoi effectué.')
+        return
+    databases = configured_databases()
+    with ExitStack() as stack:
+        connections = [stack.enter_context(closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)))
+                       for _, path in databases]
+        sync_pending_many(connections, splitwise, report_empty=True)
+
+
+def replay_analysis(dry_run_mode=False, debug_mode=False):
+    rules = load_rules(config.get('Files', 'legitimacy_rules', fallback='legitimacy_rules.ini'))
+    output = config.get('Directories', 'output') if not dry_run_mode else None
+    if not dry_run_mode and not output.strip():
+        raise ValueError('Missing output directory for transaction alerts')
+    databases = configured_databases()
     reporting = []
     for account_id, path in databases:
         print('Analyse sans import : {} ({})'.format(get_account_name(account_id), get_masked_account_id(account_id)))
@@ -608,9 +634,12 @@ def process_import(filename: str, dry_run_mode: bool, debug_mode: bool, csv_outp
 
 
 def cli(argv=None):
-    parser = argparse.ArgumentParser(description='Sans --import : rejouer les contrôles et graphiques, et actualiser les alertes sans importer de transactions.')
-    parser.add_argument(IMPORT_FLAG, dest='import_file', nargs='?', const='',
-                        metavar='FICHIER_OFX', help='Sans chemin : récupérer le dernier téléchargement.')
+    parser = argparse.ArgumentParser(description='Par défaut, rejoue les contrôles et graphiques et actualise les alertes.')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(IMPORT_FLAG, dest='import_file', nargs='?', const='',
+                      metavar='FICHIER_OFX', help='Sans chemin, récupère le dernier téléchargement.')
+    mode.add_argument(SYNC_SPLITWISE_FLAG, action='store_true',
+                      help='Reprend les envois Splitwise en attente sans import OFX.')
     parser.add_argument(DRY_RUN_FLAG, action='store_true')
     parser.add_argument(DEBUG_FLAG, action='store_true')
     parser.add_argument(CSV_OUTPUT_FLAG, action='store_true')
@@ -618,6 +647,9 @@ def cli(argv=None):
     try:
         if not config.read('conf/properties.ini'):
             raise ValueError('Fichier conf/properties.ini introuvable.')
+        if args.sync_splitwise:
+            sync_splitwise(args.dry_run)
+            return 0
         filename = args.import_file
         if filename is None:
             replay_analysis(args.dry_run, args.debug)
